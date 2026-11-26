@@ -28,6 +28,23 @@
 位置的旧派工退回（再凭它确认返回 409），并签发新派工；未改派位置保留原
 派工，仍可按原安排确认。
 
+**用纸识别（`NEW` 同名问题）**：`NEW` 是「领新纸」的 `use` 哨兵值，但旧纸
+编号允许取任意非空字符串，包括 `"NEW"`。因此每个位置另有来源标记
+`paper_source`：`"old"` 表示复用旧纸（此时 `use` 为旧纸编号，可能也是
+`"NEW"`），`"new"` 表示领新纸（`use="NEW"`）。`summary.old_sheets_used` /
+`summary.new_paper` 按 `paper_source` 统计实际来源。来源持久化在
+`positions.paper_source` 列，重启（含 Compose 命名卷重新挂载）后仍可区分。
+
+**升级前历史工单**：旧库的 `positions` 没有来源列，启动时自动加列并回填：
+编号不是 `NEW` 的记录回填为 `old`；工单未提交过编号 `NEW` 的旧纸时，
+`NEW` 标记回填为 `new`。若工单确实录入过编号 `NEW` 的旧纸、且仍存在
+`assignment='NEW'` 的升级前记录，则两种来源无法考证：查询保留原始记录，
+同时返回 `needs_review: true`、`review` 与含「待核对」的 `warnings`/
+`warning`；核对完成前该单的确认与报废一律 `409`。其余历史工单回填后按原
+派工继续处理。人工核对可直接更新该列：
+`UPDATE positions SET paper_source='old' /* 或 'new' */ WHERE work_order_id=? AND pos_index=?;`
+全部存疑行补齐后 `needs_review` 自动消失。
+
 ## 运行
 
 ### Docker Compose（推荐）
@@ -75,8 +92,17 @@ curl -X POST http://localhost:8000/work-orders \
 - `old_sheets`：至多 40 张；`front`/`back` 为折后外侧正面与背面，`null` 表示该面未印。
 
 响应（节选）：`positions` 从外到内列出每个位置——`use` 为旧纸编号或 `NEW`
-（领新纸），`faces_to_print` 为还要印的面，`dispatch_id` 为该位置派工号；
-`summary` 给出新纸用量与待印面数。
+（领新纸），`paper_source` 为规范来源字段（`old` 复用旧纸 / `new` 领新纸；
+升级前存疑记录为 `null`，其 `source` 为 `unknown`、位置级
+`needs_review=true`、`paper_source_label="待核对"`）。同时附 `source`、
+`kind`、`paper_type`、`use_type`、中文标签 `paper_source_label`/
+`source_label` 以及 `is_old_sheet`/`is_new_paper` 等同义标记；
+`faces_to_print` 为还要印的面，`dispatch_id` 为该位置派工号；`summary`
+给出按实际来源统计的新纸用量与待印面数。
+
+> 旧纸编号可以是 `"NEW"`：此时 `use` 同样显示 `"NEW"`，但
+> `paper_source="old"`，不会被算成新纸。报废该纸后该位置改为
+> `paper_source="new"`、重列待印面并换发派工号。
 
 ### 确认完工
 
@@ -93,11 +119,15 @@ curl -X POST http://localhost:8000/work-orders/$OID/scrap \
 ```
 
 响应中的 `returned_dispatches` 列出被改派位置及其已退回的旧派工号。
+注意旧纸编号与领新纸哨兵都可能显示为 `"NEW"`，是否真的换纸要结合位置上的
+`paper_source` 判断（例如旧纸 `NEW` 报废后：`old="NEW"`、`new="NEW"`，
+但来源已由 `old` 变 `new`，派工号也已换发）。
 
 ### 错误码
 
 `404` 工单/位置/派工/旧印张不存在；`409` 派工不属于该位置、旧派工已退回、
-报废已完工或已报废的旧纸；`422` 请求体校验失败（页数/张数超限、编号重复等）。
+报废已完工或已报废的旧纸、或工单为升级前来源存疑（`needs_review` 待核对，
+核对前拒绝确认与报废）；`422` 请求体校验失败（页数/张数超限、编号重复等）。
 
 ## 演示
 
@@ -108,20 +138,31 @@ curl -X POST http://localhost:8000/work-orders/$OID/scrap \
 ```
 
 演示完整流程：建单 → 位置 0 派工确认 → 报废 S2 重排 → 旧派工确认被退回（409）
-→ 新派工确认 → 纯空白面免印示例。
+→ 新派工确认 → 纯空白面免印；随后演示编号恰为 `NEW` 的旧纸：建单即识别为
+复用旧纸 → 报废后待印面重列、派工换发 → 原号确认 409、新号确认 200 →
+已完工的同名旧纸报废被 409 拒绝。
+
+升级前历史工单（存疑待核对 / 无同名旧纸可正常继续两种）另有脚本：
+
+```bash
+./demo_legacy.sh                              # Compose：经 docker compose exec 播种
+./demo_legacy.sh --local ./data/app.db http://localhost:8000   # 本机直接播种
+```
 
 ## 结构
 
 ```
 app/
-  imposition.py   补白 + 骑马钉拼版
-  planner.py      旧纸分配优化（位掩码 DP：先最少新纸，再最少待印面）
-  service.py      建单 / 确认 / 报废重排业务逻辑
-  db.py           SQLite 连接与建表
-  schemas.py      请求校验（Pydantic）
-  main.py         FastAPI 路由
-tests/            pytest（拼版、优化器、端到端 API）
-demo.sh           可演示的 API 请求脚本
+  imposition.py          补白 + 骑马钉拼版
+  planner.py             旧纸分配优化（位掩码 DP：先最少新纸，再最少待印面）
+  service.py             建单 / 确认 / 报废重排 / 历史工单核对业务逻辑
+  db.py                  SQLite 连接、建表与升级迁移回填
+  schemas.py             请求校验（Pydantic）
+  main.py                FastAPI 路由
+  seed_legacy_demo.py    构造升级前历史工单的演示/核对辅助脚本
+tests/                   pytest（拼版、优化器、用纸识别、端到端 API）
+demo.sh                  报废/确认（含 NEW 同名旧纸）API 演示
+demo_legacy.sh           升级前存疑工单待核对演示
 ```
 
 ## 限制
